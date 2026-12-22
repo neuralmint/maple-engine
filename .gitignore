@@ -1,0 +1,31 @@
+# Build artifacts
+build/
+build-*/
+*.o
+*.a
+*.so
+
+# Models and weights
+models/
+*.gguf
+*.bin
+*.pt
+*.safetensors
+
+# Benchmarks, logs, and reference dumps
+bench/
+logs/
+*.log
+docs/ref/
+
+# Generated head-QAT artifacts
+tools/head_qat/keep_ids.json
+tools/head_qat/run/
+tools/head_qat/*.json
+tools/head_qat/*.bin
+
+# Python / editor / OS cruft
+__pycache__/
+*.pyc
+.DS_Store
+.vscode/
