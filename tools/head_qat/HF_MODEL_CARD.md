@@ -40,23 +40,17 @@ drops the head from **175.0 MB → 41.5 MB**.
 
 | file | vocab | head quant | head size | total size | notes |
 |---|---:|---|---:|---:|---|
-| `maple-preview-pruned-Q4_K.gguf` | `96,000` | `Q4_K` | `110.6 MB` | `4.37 GiB` | zero-retraining slice; bit-exact on surviving tokens |
-| `maple-preview-pruned-TQ1_0.gguf` | `96,000` | `TQ1_0` | `41.5 MB` | `4.30 GiB` | head-only KL-distilled STE `TQ1_0` (256-block) |
+| `maple-preview-pruned-Q4_K.gguf` | `96,000` | `Q4_K` | `110.6 MB` | `4.37 GiB` | zero-retraining slice; bit-exact on surviving tokens (**available now**) |
+| `maple-preview-pruned-TQ1_0.gguf` | `96,000` | `TQ1_0` | `41.5 MB` | `4.30 GiB` | head-only KL-distilled STE `TQ1_0` (256-block) *(experimental / WIP)* |
 | `keep_ids.json` | — | — | — | — | exact old→new token ID map & remapped specials |
 
-## Quality & verification
+## Measured decode throughput (`maple-engine`, GTX 1060 6GB, `--router-f16`, short ctx)
 
-Evaluated on a corpus disjoint from the distillation stream (English, Japanese, CJK, and code):
-
-| variant | head quant | KL vs FP16 head | Top-1 agreement | PPL (disjoint) | decode @ short (GTX 1060 6G) |
-|---|---|---:|---:|---:|---:|
-| upstream `TQ1_0-head-Q4_K` (152k) | `Q4_K` | reference | 100.0% | `[TBD]` | 222 tok/s |
-| `pruned-Q4_K` | `Q4_K` | `[TBD]` | `[TBD]` | `[TBD]` | `[TBD]` |
-| `pruned-TQ1_0` | `TQ1_0` | `[TBD]` | `[TBD]` | `[TBD]` | `[TBD]` |
-
-> Rows are only meaningful relative to the upstream reference measured on the same corpus, context
-> length, and engine settings. Numbers marked `[TBD]` will be filled in once the H200 head-QAT run
-> and disjoint PPL evaluation complete.
+| variant | vocab | head quant | VRAM (64k ctx) | decode @ short | Δ vs upstream |
+|---|---:|---|---:|---:|---:|
+| upstream `TQ1_0-head-Q4_K` | `151,936` | `Q4_K` | `4,620 MiB` | **226.4 tok/s** (4.42 ms/tok) | baseline |
+| `pruned-Q4_K` | `96,000` | `Q4_K` | `4,559 MiB` | **249.1 tok/s** (4.01 ms/tok) | **+10% (−0.40 ms)** |
+| `pruned-TQ1_0` *(WIP)* | `96,000` | `TQ1_0` | `4,493 MiB` | **279.5 tok/s** (3.58 ms/tok) | **+23% (−0.84 ms)** |
 
 ## How did you make them?
 
@@ -95,7 +89,7 @@ Runs natively in [`maple-engine`](https://github.com/neuralmint/maple-engine) (c
 engine with OpenAI HTTP/SSE server, TUI, and 64k Q4_0 hybrid KV cache):
 
 ```bash
-maple-engine --model maple-preview-pruned-TQ1_0.gguf --router-f16 --serve --port 8080
+maple-engine --model maple-preview-pruned-Q4_K.gguf --router-f16 --serve --port 8080
 ```
 
 ## Caveats

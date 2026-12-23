@@ -246,7 +246,7 @@ __global__ void __launch_bounds__(256, 4) k_lm_head_gemv_tq1(
     const float* cp = scorr + pr * 16;
     const int32_t* x2p = sx2 + (pr * 2) * 40 + l;
 
-    const int n_pairs = n_vocab >> 1;   // n_vocab is a multiple of 256
+    const int n_pairs = n_vocab >> 1;   // n_vocab is a multiple of 128
     const int pstart = (blockIdx.x * n_pairs) / gridDim.x;
     const int pend = ((blockIdx.x + 1) * n_pairs) / gridDim.x;
     int pair = pstart + wid;

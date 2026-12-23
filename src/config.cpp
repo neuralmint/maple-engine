@@ -118,9 +118,9 @@ bool ModelConfig::validate(std::string* err) const {
     if (n_expert_used != kNumExpertsUsed) {
         return bad("n_expert_used=" + std::to_string(n_expert_used) + " (expected 8)");
     }
-    if (n_vocab <= 0 || (n_vocab % 256) != 0) {
+    if (n_vocab <= 0 || (n_vocab % 128) != 0) {
         return bad("n_vocab=" + std::to_string(n_vocab) +
-                   " (expected a positive multiple of 256, e.g. 96000 or 151936)");
+                   " (expected a positive multiple of 128, e.g. 96000 or 151936)");
     }
     if (rope_n_rot != kRopeRotDims) return bad("rope_n_rot=" + std::to_string(rope_n_rot) + " (expected 64)");
     if (sliding_window != kSlidingWindow) {

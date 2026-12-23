@@ -52,7 +52,7 @@ struct ModelConfig {
     std::vector<LayerConfig> layers;    // size == n_layer
 
     // Reads metadata (maple.*, general.*, tokenizer.ggml.* ids) from the GGUF.
-    // Validates the fixed dimensions above, n_vocab (positive multiple of 256)
+    // Validates the fixed dimensions above, n_vocab (positive multiple of 128)
     // and the sliding pattern {3,7,11,15,19,23} = full; returns false with a
     // message otherwise.
     static bool load(const std::string& gguf_path, ModelConfig* out, std::string* err);
