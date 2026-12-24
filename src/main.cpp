@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -30,11 +31,13 @@ void print_usage(const char* argv0) {
                  "  --tokens IDS          prompt as token IDs (comma/space separated); overrides prompt text\n"
                  "  --max-tokens N        maximum tokens to generate (default: 128)\n"
                  "  --temperature F       sampling temperature; 0 = greedy (default: 0)\n"
-                 "  --top-k N             top-k sampling (0 = disabled, default: 0)\n"
+                 "  --top-k N             MoE top-k experts (1..16; clamped to model n_expert_used, default: GGUF)\n"
                  "  --top-p F             nucleus sampling probability (default: 1.0)\n"
                  "  --min-p F             min-p sampling threshold (default: 0.0)\n"
                  "  --seed N              RNG seed (uint64, default: 0x9E3779B97F4A7C15)\n"
                  "  --router-f16          store router weights as F16 with FP32 accumulation (saves 24 MiB)\n"
+                 "  --loop-layers A,B,C   re-run layers with extra virtual KV layers (0..23, max 8)\n"
+                 "  --loop-layer L        alias for --loop-layers L (-1 disables)\n"
                  "  --max-context N       context limit in tokens, <= 65536 (default: 65536)\n"
                  "  --print-memory        print the memory plan to stderr\n"
                  "  --bench               print prefill/decode timing to stderr\n"
@@ -109,6 +112,31 @@ bool parse_token_list(const std::string& s, std::vector<maple::TokenId>* out) {
     return !out->empty();
 }
 
+bool parse_loop_layers(const std::string& s, std::vector<int>* out) {
+    out->clear();
+    const char* p = s.c_str();
+    while (*p) {
+        while (*p == ' ' || *p == '\t') ++p;
+        if (!*p) break;
+        char* end = nullptr;
+        errno = 0;
+        long v = std::strtol(p, &end, 10);
+        if (end == p || errno != 0 || v < 0 || v >= maple::kNumLayers) return false;
+        if (*end != '\0' && *end != ',' && *end != ' ' && *end != '\t') return false;
+        out->push_back(static_cast<int>(v));
+        while (*end == ' ' || *end == '\t') ++end;
+        if (*end == ',') {
+            ++end;
+            if (!*end) return false;
+        }
+        p = end;
+    }
+    if (out->empty() || out->size() > 8) return false;
+    std::sort(out->begin(), out->end());
+    out->erase(std::unique(out->begin(), out->end()), out->end());
+    return out->size() <= 8;
+}
+
 bool dump_logits(const std::string& path, const float* logits, int n_vocab, std::string* err) {
     FILE* f = std::fopen(path.c_str(), "wb");
     if (!f) {
@@ -149,6 +177,8 @@ int main(int argc, char** argv) {
     bool print_tokens = false;
     bool debug_sync = false;
     int max_context = maple::kDefaultMaxCtx;
+    int top_k_experts = 0;   // 0 = use GGUF n_expert_used
+    std::vector<int> loop_layers;
     bool router_f16 = false;
     bool serve = false;
     bool setup_flag = false;
@@ -171,6 +201,7 @@ int main(int argc, char** argv) {
     bool max_context_set = false;
     bool temperature_set = false;
     bool top_p_set = false;
+    bool loop_layers_set = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -220,11 +251,32 @@ int main(int argc, char** argv) {
             const char* v = need_value("--top-k");
             if (!v) return 2;
             long long n = 0;
-            if (!parse_int64(v, &n) || n < 0) {
-                std::fprintf(stderr, "error: invalid --top-k '%s'\n", v);
+            if (!parse_int64(v, &n) || n < 1 || n > 16) {
+                std::fprintf(stderr, "error: invalid --top-k '%s' (expected 1..16)\n", v);
                 return 2;
             }
-            sopt.top_k = static_cast<int>(n);
+            top_k_experts = static_cast<int>(n);
+        } else if (a == "--loop-layers") {
+            const char* v = need_value("--loop-layers");
+            if (!v) return 2;
+            if (!parse_loop_layers(v, &loop_layers)) {
+                std::fprintf(stderr,
+                             "error: invalid --loop-layers '%s' (expected comma-separated layers 0..23, max 8)\n",
+                             v);
+                return 2;
+            }
+            loop_layers_set = true;
+        } else if (a == "--loop-layer") {
+            const char* v = need_value("--loop-layer");
+            if (!v) return 2;
+            long long n = 0;
+            if (!parse_int64(v, &n) || n < -1 || n >= maple::kNumLayers) {
+                std::fprintf(stderr, "error: invalid --loop-layer '%s' (expected 0..23)\n", v);
+                return 2;
+            }
+            loop_layers.clear();
+            if (n >= 0) loop_layers.push_back(static_cast<int>(n));
+            loop_layers_set = true;
         } else if (a == "--top-p") {
             const char* v = need_value("--top-p");
             if (!v) return 2;
@@ -345,6 +397,22 @@ int main(int argc, char** argv) {
         if (max_context_set) acfg.max_context = max_context;
         if (temperature_set) acfg.temperature = sopt.temperature;
         if (top_p_set) acfg.top_p = sopt.top_p;
+        if (loop_layers_set) {
+            acfg.loop_layers.clear();
+            for (size_t i = 0; i < loop_layers.size(); ++i) {
+                if (i) acfg.loop_layers += ',';
+                acfg.loop_layers += std::to_string(loop_layers[i]);
+            }
+        } else if (!acfg.loop_layers.empty()) {
+            std::vector<int> cfg_loop_layers;
+            if (!parse_loop_layers(acfg.loop_layers, &cfg_loop_layers)) {
+                std::fprintf(stderr,
+                             "error: invalid loop_layers '%s' in config '%s' (expected comma-separated layers 0..23, max 8)\n",
+                             acfg.loop_layers.c_str(), cfg_path.c_str());
+                return 2;
+            }
+            loop_layers = cfg_loop_layers;
+        }
         if (router_f16) acfg.router_f16 = true;
         if (acfg.model.empty()) acfg.model = maple::detect_default_model_path();
         if (acfg.host.empty()) acfg.host = "127.0.0.1";
@@ -379,6 +447,8 @@ int main(int argc, char** argv) {
                 eopt.router_format =
                     router_f16 ? maple::RouterFormat::F16_F32Accum : maple::RouterFormat::FP32;
                 eopt.max_context = max_context;
+                eopt.n_expert_used = top_k_experts;
+                eopt.loop_layers = loop_layers;
                 eopt.debug_sync = debug_sync;
                 eopt.print_memory = print_memory;
                 eopt.quiet = use_tui;
@@ -490,6 +560,8 @@ int main(int argc, char** argv) {
     eopt.model_path = model_path;
     eopt.router_format = router_f16 ? maple::RouterFormat::F16_F32Accum : maple::RouterFormat::FP32;
     eopt.max_context = max_context;
+    eopt.n_expert_used = top_k_experts;
+    eopt.loop_layers = loop_layers;
     eopt.debug_sync = debug_sync;
     eopt.print_memory = print_memory;
 

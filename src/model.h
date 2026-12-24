@@ -33,9 +33,9 @@ struct ModelRunner {
 
 private:
     bool run_layer_prefill(int l, int p0, int n_tokens, int n_kv_full,
-                           int n_kv_slide, std::string* err);
+                           int n_kv_slide, std::string* err, int kv_layer_idx = -1);
     bool run_layer_decode(int l, int pos, int n_kv_full, int n_kv_slide,
-                          std::string* err);
+                          std::string* err, int kv_layer_idx = -1);
     bool run_head(int row, std::string* err);
     bool check(const char* what, std::string* err) const;
 };

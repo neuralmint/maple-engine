@@ -6,18 +6,29 @@
 namespace maple {
 namespace {
 
-int count_layers(const ModelConfig& cfg, bool sliding) {
-    if (cfg.n_layer > 0 && static_cast<int>(cfg.layers.size()) == cfg.n_layer) {
-        int n = 0;
-        for (const LayerConfig& lc : cfg.layers) {
-            if (lc.sliding == sliding) ++n;
-        }
-        return n;
-    }
+bool layer_sliding(const ModelConfig& cfg, int l) {
     const int n_layer = cfg.n_layer > 0 ? cfg.n_layer : kNumLayers;
+    const bool have_layers =
+        cfg.n_layer > 0 && static_cast<int>(cfg.layers.size()) == cfg.n_layer;
+    if (l >= n_layer) {
+        // Virtual loop layer: same sliding flag as its source loop_layers[k].
+        const size_t k = static_cast<size_t>(l - n_layer);
+        int src = (k < cfg.loop_layers.size()) ? cfg.loop_layers[k] : l;
+        if (src < 0 || src >= n_layer) src = l;
+        if (have_layers && src >= 0 && src < n_layer) {
+            return cfg.layers[static_cast<size_t>(src)].sliding;
+        }
+        return ((src % 4) != 3);
+    }
+    if (have_layers) return cfg.layers[static_cast<size_t>(l)].sliding;
+    return ((l % 4) != 3);
+}
+
+int count_layers(const ModelConfig& cfg, bool sliding) {
+    const int n_layers = kv_layer_count(cfg);
     int n = 0;
-    for (int i = 0; i < n_layer; ++i) {
-        if (((i % 4) != 3) == sliding) ++n;
+    for (int l = 0; l < n_layers; ++l) {
+        if (layer_sliding(cfg, l) == sliding) ++n;
     }
     return n;
 }
@@ -107,11 +118,12 @@ HybridKvCache* HybridKvCache::create(const ModelConfig& cfg, std::string* err) {
         }
     }
 
-    im.views.resize(static_cast<size_t>(cfg.n_layer));
+    const int n_kv_layers = kv_layer_count(cfg);
+    im.views.resize(static_cast<size_t>(n_kv_layers));
     uint64_t full_off = 0;
     uint64_t slide_off = 0;
-    for (int l = 0; l < cfg.n_layer; ++l) {
-        const bool sliding = cfg.layers.empty() ? ((l % 4) != 3) : cfg.layers[static_cast<size_t>(l)].sliding;
+    for (int l = 0; l < n_kv_layers; ++l) {
+        const bool sliding = layer_sliding(cfg, l);
         KvLayerView v;
         v.layer = l;
         v.sliding = sliding;

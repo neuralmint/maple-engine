@@ -165,6 +165,8 @@ bool load_app_config(const std::string& path, AppConfig* out, std::string* err) 
         } else if (key == "repeat_penalty") {
             float v = 0.0f;
             if (parse_float_value(val, &v) && v >= 0.5f && v <= 2.0f) out->repeat_penalty = v;
+        } else if (key == "loop_layers") {
+            out->loop_layers = val;
         }
     }
     return true;
@@ -196,6 +198,7 @@ bool save_app_config(const std::string& path, const AppConfig& cfg, std::string*
     f << "temperature=" << format_float_short(cfg.temperature) << "\n";
     f << "top_p=" << format_float_short(cfg.top_p) << "\n";
     f << "repeat_penalty=" << format_float_short(cfg.repeat_penalty) << "\n";
+    if (!cfg.loop_layers.empty()) f << "loop_layers=" << cfg.loop_layers << "\n";
     if (!f.good()) {
         if (err) *err = "failed while writing config '" + path + "'";
         return false;

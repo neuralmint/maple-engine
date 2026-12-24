@@ -95,6 +95,8 @@ struct EngineOptions {
     std::string  model_path;                 // GGUF file
     RouterFormat router_format = RouterFormat::FP32;
     int          max_context = kDefaultMaxCtx; // <= 65536; sizes KV, masks, and FA planning
+    int          n_expert_used = 0;          // 0 = use GGUF n_expert_used; else override [1,16]
+    std::vector<int> loop_layers;            // sorted unique layers to re-run with extra KV layers
     bool         debug_sync = false;         // synchronize + check after every launch
     bool         print_memory = false;       // print MemoryPlan to stderr
     bool         quiet = false;              // suppress snapshot stderr logs (TUI owns terminal)

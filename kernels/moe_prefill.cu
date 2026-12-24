@@ -256,7 +256,7 @@ __device__ __forceinline__ void dot_4x4_halfk(
 // ---------------------------------------------------------------------------
 __global__ __launch_bounds__(256)
 void k_moe_plan_prefill(const float* __restrict__ router_logits, int T,
-                        MoEMeta* __restrict__ meta) {
+                        MoEMeta* __restrict__ meta, int top_k) {
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -282,47 +282,102 @@ void k_moe_plan_prefill(const float* __restrict__ router_logits, int T,
             mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
         }
 
-        float my_val = -INFINITY;
-        int my_id = 256;
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            float bv = v[0];
-            int bi = id[0];
+        if (top_k == kMoeTopK) {
+            // Fast path: exact original top-8 selection/renormalization.
+            float my_val = -INFINITY;
+            int my_id = 256;
             #pragma unroll
-            for (int k = 1; k < 8; ++k) {
-                if (v[k] > bv) {
-                    bv = v[k];
-                    bi = id[k];
+            for (int r = 0; r < 8; ++r) {
+                float bv = v[0];
+                int bi = id[0];
+                #pragma unroll
+                for (int k = 1; k < 8; ++k) {
+                    if (v[k] > bv) {
+                        bv = v[k];
+                        bi = id[k];
+                    }
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                    const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                    if (ov > bv || (ov == bv && oi < bi)) {
+                        bv = ov;
+                        bi = oi;
+                    }
+                }
+                if (lane == r) {
+                    my_val = bv;
+                    my_id = bi;
+                }
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    if (id[k] == bi) v[k] = -INFINITY;
                 }
             }
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
-                const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
-                if (ov > bv || (ov == bv && oi < bi)) {
-                    bv = ov;
-                    bi = oi;
-                }
-            }
-            if (lane == r) {
-                my_val = bv;
-                my_id = bi;
-            }
+            const float e = (lane < 8) ? expf(my_val - mx) : 0.0f;
+            float sum_top = 0.0f;
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
-                if (id[k] == bi) v[k] = -INFINITY;
+                sum_top += __shfl_sync(0xffffffffu, e, k);
             }
-        }
-        const float e = (lane < 8) ? expf(my_val - mx) : 0.0f;
-        float sum_top = 0.0f;
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            sum_top += __shfl_sync(0xffffffffu, e, k);
-        }
-        const float denom = sum_top + 1e-20f;
-        if (lane < 8) {
-            meta->top8_ids[t * 8 + lane] = my_id;
-            meta->top8_w[t * 8 + lane] = e / denom;
+            const float denom = sum_top + 1e-20f;
+            if (lane < 8) {
+                meta->top8_ids[t * 8 + lane] = my_id;
+                meta->top8_w[t * 8 + lane] = e / denom;
+            }
+        } else {
+            // Generic top_k: full 256-way softmax, then select top_k on the
+            // logits and renormalize those softmax probabilities to sum 1.
+            float sum_all_local = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) sum_all_local += expf(v[k] - mx);
+            float sum_all = sum_all_local;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                sum_all += __shfl_xor_sync(0xffffffffu, sum_all, off);
+            }
+
+            float my_val = -INFINITY;
+            int my_id = 256;
+            for (int r = 0; r < top_k; ++r) {
+                float bv = v[0];
+                int bi = id[0];
+                #pragma unroll
+                for (int k = 1; k < 8; ++k) {
+                    if (v[k] > bv) {
+                        bv = v[k];
+                        bi = id[k];
+                    }
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                    const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                    if (ov > bv || (ov == bv && oi < bi)) {
+                        bv = ov;
+                        bi = oi;
+                    }
+                }
+                if (lane == r) {
+                    my_val = bv;
+                    my_id = bi;
+                }
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    if (id[k] == bi) v[k] = -INFINITY;
+                }
+            }
+            const float prob = (lane < top_k) ? expf(my_val - mx) / sum_all : 0.0f;
+            float sum_top = 0.0f;
+            for (int k = 0; k < top_k; ++k) {
+                sum_top += __shfl_sync(0xffffffffu, prob, k);
+            }
+            const float denom = sum_top + 1e-20f;
+            if (lane < top_k) {
+                meta->top8_ids[t * top_k + lane] = my_id;
+                meta->top8_w[t * top_k + lane] = prob / denom;
+            }
         }
     }
     __syncthreads();
@@ -331,7 +386,7 @@ void k_moe_plan_prefill(const float* __restrict__ router_logits, int T,
     s_count[tid] = 0;
     __syncthreads();
 
-    const int total = T * 8;
+    const int total = T * top_k;
     for (int idx = tid; idx < total; idx += 256) {
         const int e = meta->top8_ids[idx];
         atomicAdd(&s_count[e], 1);
@@ -356,9 +411,10 @@ void k_moe_plan_prefill(const float* __restrict__ router_logits, int T,
     for (int idx = tid; idx < total; idx += 256) {
         const int e = meta->top8_ids[idx];
         const int pos = atomicAdd(&s_cursor[e], 1);
-        const int t = idx >> 3;
+        const int t = (top_k == kMoeTopK) ? (idx >> 3) : (idx / top_k);
         meta->assign_token[pos] = (uint16_t)t;
         meta->tok_slot_to_assign[idx] = (uint16_t)pos;
+        meta->assign_w[pos] = meta->top8_w[idx];
     }
     __syncthreads();
 
@@ -426,15 +482,7 @@ void k_moe_gate_up_small(const void* __restrict__ gate_exps,
                 const int a = a0 + tid;
                 const int tok = __ldg(&meta->assign_token[a]);
                 stok[tid] = tok;
-                float wt = 0.0f;
-                #pragma unroll
-                for (int kk = 0; kk < 8; ++kk) {
-                    if (static_cast<int>(__ldg(&meta->tok_slot_to_assign[tok * 8 + kk])) == a) {
-                        wt = __ldg(&meta->top8_w[tok * 8 + kk]);
-                        break;
-                    }
-                }
-                swt[tid] = wt;
+                swt[tid] = __ldg(&meta->assign_w[a]);
             } else {
                 stok[tid] = 0;
                 swt[tid] = 0.0f;
@@ -564,15 +612,7 @@ void k_moe_gate_up_prefill(const void* __restrict__ gate_exps,
                 const int a = a0 + tid;
                 const int tok = __ldg(&meta->assign_token[a]);
                 s_tok[tid] = tok;
-                float wt = 0.0f;
-                #pragma unroll
-                for (int kk = 0; kk < 8; ++kk) {
-                    if (static_cast<int>(__ldg(&meta->tok_slot_to_assign[tok * 8 + kk])) == a) {
-                        wt = __ldg(&meta->top8_w[tok * 8 + kk]);
-                        break;
-                    }
-                }
-                s_wt[tid] = wt;
+                s_wt[tid] = __ldg(&meta->assign_w[a]);
             } else {
                 s_tok[tid] = 0;
                 s_wt[tid] = 0.0f;
@@ -903,15 +943,14 @@ void k_moe_reduce_residual(const float* __restrict__ expert_out,
                            const MoEMeta* __restrict__ meta,
                            const float* __restrict__ residual,
                            float* __restrict__ out,
-                           int T) {
+                           int T, int top_k) {
     const int t = blockIdx.x;
     if (t >= T) return;
     const int tid = threadIdx.x;
 
-    int assign[8];
-    #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        assign[k] = __ldg(&meta->tok_slot_to_assign[t * 8 + k]);
+    int assign[kMoeMaxTopK];
+    for (int k = 0; k < top_k; ++k) {
+        assign[k] = __ldg(&meta->tok_slot_to_assign[t * top_k + k]);
     }
     const float4* res4 = reinterpret_cast<const float4*>(residual + (size_t)t * 2048);
     float4* dst4 = reinterpret_cast<float4*>(out + (size_t)t * 2048);
@@ -920,8 +959,7 @@ void k_moe_reduce_residual(const float* __restrict__ expert_out,
     for (int pass = 0; pass < 2; ++pass) {
         const int i4 = tid + pass * 256;
         float4 v = __ldg(&res4[i4]);
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {
+        for (int k = 0; k < top_k; ++k) {
             const float4 ev = __ldg(reinterpret_cast<const float4*>(
                 expert_out + (size_t)assign[k] * 2048) + i4);
             v.x += ev.x;
@@ -936,27 +974,34 @@ void k_moe_reduce_residual(const float* __restrict__ expert_out,
 } // namespace
 
 void launch_moe_plan_prefill(const float* router_logits, int T, MoEMeta* meta,
-                             cudaStream_t stream) {
+                             cudaStream_t stream, int top_k) {
     if (T <= 0) return;
-    k_moe_plan_prefill<<<1, 256, 0, stream>>>(router_logits, T, meta);
+    if (top_k < 1 || top_k > kMoeMaxTopK) top_k = kMoeTopK;
+    k_moe_plan_prefill<<<1, 256, 0, stream>>>(router_logits, T, meta, top_k);
 }
 
 void launch_moe_gate_up_prefill(const void* gate_exps, const void* up_exps,
                                 const ActQ8* x_q8, const MoEMeta* meta, ActQ8* moe_act,
-                                int T, float clamp, cudaStream_t stream) {
+                                int T, float clamp, cudaStream_t stream, int top_k) {
     if (T <= 0) return;
+    if (top_k < 1 || top_k > kMoeMaxTopK) top_k = kMoeTopK;
     if (T <= 192) {
         const dim3 grid(16, kMoeNumExperts);
-        k_moe_gate_up_small<<<grid, 256, 0, stream>>>(gate_exps, up_exps, x_q8, meta, moe_act, clamp);
+        (void)top_k;
+        k_moe_gate_up_small<<<grid, 256, 0, stream>>>(gate_exps, up_exps, x_q8, meta,
+                                                      moe_act, clamp);
     } else {
         const dim3 grid(8, kMoeNumExperts);
-        k_moe_gate_up_prefill<<<grid, 256, 0, stream>>>(gate_exps, up_exps, x_q8, meta, moe_act, T, clamp);
+        (void)top_k;
+        k_moe_gate_up_prefill<<<grid, 256, 0, stream>>>(gate_exps, up_exps, x_q8, meta,
+                                                        moe_act, T, clamp);
     }
 }
 
 void launch_moe_down_prefill(const void* down_exps, const ActQ8* moe_act,
                              const MoEMeta* meta, float* expert_out, int T,
-                             cudaStream_t stream) {
+                             cudaStream_t stream, int top_k) {
+    (void)top_k;
     if (T <= 0) return;
     if (T <= 192) {
         const dim3 grid(64, kMoeNumExperts);
@@ -969,9 +1014,10 @@ void launch_moe_down_prefill(const void* down_exps, const ActQ8* moe_act,
 
 void launch_moe_reduce_residual(const float* expert_out, const MoEMeta* meta,
                                 const float* residual, float* out, int T,
-                                cudaStream_t stream) {
+                                cudaStream_t stream, int top_k) {
     if (T <= 0) return;
-    k_moe_reduce_residual<<<T, 256, 0, stream>>>(expert_out, meta, residual, out, T);
+    if (top_k < 1 || top_k > kMoeMaxTopK) top_k = kMoeTopK;
+    k_moe_reduce_residual<<<T, 256, 0, stream>>>(expert_out, meta, residual, out, T, top_k);
 }
 
 } // namespace maple

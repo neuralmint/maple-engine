@@ -18,6 +18,14 @@ struct KvCachePlan {
     uint64_t total_bytes = 0;            // 226.125 MiB for this model
 };
 
+// Number of KV layers allocated: cfg.n_layer plus one virtual layer at
+// cfg.n_layer + k for each entry cfg.loop_layers[k] (same sliding flag as the
+// source layer).
+inline int kv_layer_count(const ModelConfig& cfg) {
+    const int n_layer = cfg.n_layer > 0 ? cfg.n_layer : kNumLayers;
+    return n_layer + (cfg.n_layer > 0 ? static_cast<int>(cfg.loop_layers.size()) : 0);
+}
+
 KvCachePlan plan_kv_cache(const ModelConfig& cfg);
 
 struct KvLayerView {
@@ -32,7 +40,7 @@ class HybridKvCache {
 public:
     static HybridKvCache* create(const ModelConfig& cfg, std::string* err); // cudaMemset(0) both arenas
     ~HybridKvCache();
-    KvLayerView layer(int l) const;       // 0 <= l < n_layer
+    KvLayerView layer(int l) const;       // 0 <= l < kv_layer_count(cfg)
     const KvCachePlan& plan() const;
 private:
     HybridKvCache();

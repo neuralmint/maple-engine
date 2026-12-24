@@ -44,8 +44,11 @@ ScratchSizes scratch_sizes(const ModelConfig& cfg) {
     s.q_f32 = static_cast<uint64_t>(kMaxPrefillChunk) * kNumHeads * kHeadDim * sizeof(float);
     s.fa_region = kFaRegionBytes;
     s.x_q8 = static_cast<uint64_t>(kMaxPrefillChunk) * kActGroups2048 * sizeof(ActQ8);
-    s.moe_act = static_cast<uint64_t>(kMoeMaxAssign) * kActGroups512 * sizeof(ActQ8);
-    s.expert_out = static_cast<uint64_t>(kMoeMaxAssign) * kHiddenSize * sizeof(float);
+    const int top_k = cfg.n_expert_used > 0 ? cfg.n_expert_used : kNumExpertsUsed;
+    const uint64_t max_assign = static_cast<uint64_t>(kMaxPrefillChunk) *
+                                static_cast<uint64_t>(top_k);
+    s.moe_act = max_assign * kActGroups512 * sizeof(ActQ8);
+    s.expert_out = max_assign * kHiddenSize * sizeof(float);
     s.logits = static_cast<uint64_t>(cfg.n_vocab > 0 ? cfg.n_vocab : kVocabSize) * sizeof(float);
     s.moe_meta = sizeof(MoEMeta);
     s.mask_full = static_cast<uint64_t>(kMaxPrefillChunk) * effective_max_ctx(cfg) * sizeof(uint16_t);

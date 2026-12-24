@@ -42,6 +42,7 @@ struct ModelConfig {
     int rope_n_rot = 0;
     int sliding_window = 0;
     int max_context = kDefaultMaxCtx;   // set by EngineOptions before planning
+    std::vector<int> loop_layers;       // sorted unique layers to re-run with extra KV layers (max 8)
     int bos_id = -1;
     int eos_id = -1;
     bool add_bos_token = false;

@@ -87,7 +87,7 @@ __device__ __forceinline__ void router_merge16_desc(uint64_t& key, int lane) {
 
 template <bool F16_WEIGHTS>
 __global__ __launch_bounds__(256)
-void k_router_fused_decode(RouterDecodeParams p) {
+void k_router_fused_decode(RouterDecodeParams p, int top_k) {
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -97,6 +97,9 @@ void k_router_fused_decode(RouterDecodeParams p) {
     __shared__ float warp_scratch[8];
     __shared__ int s_old;
     __shared__ uint64_t s_top[96];
+    __shared__ uint64_t s_red[8];
+    __shared__ uint64_t s_best;
+    __shared__ uint64_t s_sel[kMoeMaxTopK];
 
     // ---- RMSNorm(hidden, ffn_norm) -> sx[2048] ----
     const float4 h0 = __ldg(reinterpret_cast<const float4*>(p.hidden + tid * 8));
@@ -193,44 +196,95 @@ void k_router_fused_decode(RouterDecodeParams p) {
     __syncthreads();
     if (s_old != static_cast<int>(gridDim.x) - 1) return;
 
-    // ---- Last block: block-wide bitonic top-8 + softmax + renormalize ----
-    // Each of the 8 warps sorts 32 logits (descending), then warps 0..3 merge
-    // pairs of top-8 lists and warp 0 merges the final four lists.
-    uint64_t key = router_make_key(__ldcg(p.meta->router_logits + tid), tid);
-    router_sort32_desc(key, lane);
-    if (lane < 8) s_top[warp * 8 + lane] = key;
-    __syncthreads();
-    if (warp < 4) {
-        const int list = (lane < 16) ? (lane >> 3) : 0;
-        const int pos = lane & 7;
-        const int src = (list == 1) ? (7 - pos) : pos;
-        key = s_top[(warp * 2 + list) * 8 + src];
-        router_merge16_desc(key, lane);
-        if (lane < 8) s_top[64 + warp * 8 + lane] = key;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        const int list = lane >> 3;
-        const int pos = lane & 7;
-        const int src = (list & 1) ? (7 - pos) : pos;
-        key = s_top[64 + list * 8 + src];
-        router_merge16_desc(key, lane);
-        const uint64_t other = router_shfl64(key, 31 - lane);
-        if (lane >= 8 && lane < 16) key = other;
-        router_merge16_desc(key, lane);
-        const float val = router_key_val(key);
-        const float mx = __shfl_sync(0xffffffffu, val, 0);
-        const float e = (lane < kTopK) ? expf(val - mx) : 0.0f;
-        float sum_e = e;
-        sum_e += __shfl_xor_sync(0xffffffffu, sum_e, 4);
-        sum_e += __shfl_xor_sync(0xffffffffu, sum_e, 2);
-        sum_e += __shfl_xor_sync(0xffffffffu, sum_e, 1);
-        const float denom = sum_e + 1e-20f;
-        if (lane < kTopK) {
-            p.meta->top8_ids[lane] = router_key_id(key);
-            p.meta->top8_w[lane] = e / denom;
+    // ---- Last block: top-k selection + softmax + renormalize ----
+    if (top_k == kTopK) {
+        // Fast path: block-wide bitonic top-8. Each of the 8 warps sorts 32
+        // logits (descending), then warps 0..3 merge pairs of top-8 lists and
+        // warp 0 merges the final four lists.
+        uint64_t key = router_make_key(__ldcg(p.meta->router_logits + tid), tid);
+        router_sort32_desc(key, lane);
+        if (lane < 8) s_top[warp * 8 + lane] = key;
+        __syncthreads();
+        if (warp < 4) {
+            const int list = (lane < 16) ? (lane >> 3) : 0;
+            const int pos = lane & 7;
+            const int src = (list == 1) ? (7 - pos) : pos;
+            key = s_top[(warp * 2 + list) * 8 + src];
+            router_merge16_desc(key, lane);
+            if (lane < 8) s_top[64 + warp * 8 + lane] = key;
         }
-        if (lane == 0) p.meta->router_counter = 0;
+        __syncthreads();
+        if (warp == 0) {
+            const int list = lane >> 3;
+            const int pos = lane & 7;
+            const int src = (list & 1) ? (7 - pos) : pos;
+            key = s_top[64 + list * 8 + src];
+            router_merge16_desc(key, lane);
+            const uint64_t other = router_shfl64(key, 31 - lane);
+            if (lane >= 8 && lane < 16) key = other;
+            router_merge16_desc(key, lane);
+            const float val = router_key_val(key);
+            const float mx = __shfl_sync(0xffffffffu, val, 0);
+            const float e = (lane < kTopK) ? expf(val - mx) : 0.0f;
+            float sum_e = e;
+            sum_e += __shfl_xor_sync(0xffffffffu, sum_e, 4);
+            sum_e += __shfl_xor_sync(0xffffffffu, sum_e, 2);
+            sum_e += __shfl_xor_sync(0xffffffffu, sum_e, 1);
+            const float denom = sum_e + 1e-20f;
+            if (lane < kTopK) {
+                p.meta->top8_ids[lane] = router_key_id(key);
+                p.meta->top8_w[lane] = e / denom;
+            }
+            if (lane == 0) p.meta->router_counter = 0;
+        }
+    } else {
+        // Parallel top_k != 8 path: all 256 threads own one packed key and
+        // run top_k block-wide argmax passes (ties lower id first). Selected
+        // weights are softmax-normalized over the top_k only; the 256-way
+        // softmax denominator cancels in that renormalization.
+        uint64_t key = router_make_key(__ldcg(p.meta->router_logits + tid), tid);
+        for (int r = 0; r < top_k; ++r) {
+            uint64_t bk = key;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const uint64_t o = router_shfl_xor64(bk, off);
+                if (o > bk) bk = o;
+            }
+            if (lane == 0) s_red[warp] = bk;
+            __syncthreads();
+            if (warp == 0) {
+                uint64_t b = (lane < 8) ? s_red[lane] : 0;
+                #pragma unroll
+                for (int off = 4; off > 0; off >>= 1) {
+                    const uint64_t o = router_shfl_xor64(b, off);
+                    if (o > b) b = o;
+                }
+                if (lane == 0) s_best = b;
+            }
+            __syncthreads();
+            const uint64_t best = s_best;
+            if (key == best) {
+                s_sel[r] = best;
+                key = 0;
+            }
+        }
+        __syncthreads();
+        if (warp == 0) {
+            const float mx = __shfl_sync(0xffffffffu,
+                (lane == 0) ? router_key_val(s_sel[0]) : 0.0f, 0);
+            const float e = (lane < top_k) ? expf(router_key_val(s_sel[lane]) - mx) : 0.0f;
+            float sum_e = e;
+            sum_e += __shfl_xor_sync(0xffffffffu, sum_e, 8);
+            sum_e += __shfl_xor_sync(0xffffffffu, sum_e, 4);
+            sum_e += __shfl_xor_sync(0xffffffffu, sum_e, 2);
+            sum_e += __shfl_xor_sync(0xffffffffu, sum_e, 1);
+            const float denom = sum_e + 1e-20f;
+            if (lane < top_k) {
+                p.meta->top8_ids[lane] = router_key_id(s_sel[lane]);
+                p.meta->top8_w[lane] = e / denom;
+            }
+            if (lane == 0) p.meta->router_counter = 0;
+        }
     }
 }
 
@@ -350,11 +404,12 @@ void k_router_gemm_prefill(const float* __restrict__ x_norm,
 
 } // namespace
 
-void launch_router_fused_decode(const RouterDecodeParams& p, cudaStream_t stream) {
+void launch_router_fused_decode(const RouterDecodeParams& p, cudaStream_t stream, int top_k) {
+    if (top_k < 1 || top_k > kMoeMaxTopK) top_k = kMoeTopK;
     if (p.format == RouterFormat::F16_F32Accum) {
-        k_router_fused_decode<true><<<kRouterDecodeGrid, 256, 0, stream>>>(p);
+        k_router_fused_decode<true><<<kRouterDecodeGrid, 256, 0, stream>>>(p, top_k);
     } else {
-        k_router_fused_decode<false><<<kRouterDecodeGrid, 256, 0, stream>>>(p);
+        k_router_fused_decode<false><<<kRouterDecodeGrid, 256, 0, stream>>>(p, top_k);
     }
 }
 

@@ -165,15 +165,89 @@ void k_moe_down_decode(MoeDownDecodeParams p) {
     }
 }
 
+// top_k != 8 Down kernel: same math as the fast path, with top_k runtime
+// loop bound and dynamic shared memory sized for exactly top_k experts
+// (960 B/expert) so occupancy is not capped by a 16-expert static buffer.
+__global__ __launch_bounds__(128, 8)
+void k_moe_down_decode_var(MoeDownDecodeParams p, int top_k) {
+    extern __shared__ __align__(16) uint8_t smem[];
+    const int ngroups = top_k * 16;
+    int8_t* sxq = reinterpret_cast<int8_t*>(smem);
+    float* sd = reinterpret_cast<float*>(smem + (size_t)ngroups * 32);
+    float* scorr = sd + ngroups;
+    int32_t* sx2 = reinterpret_cast<int32_t*>(scorr + ngroups);
+
+    tq1_pack_act_compact_x2(p.moe_act, ngroups, sxq, sd, scorr, sx2);
+
+    const int tid = threadIdx.x;
+    const int l = tid & 7;
+    const int r_local = tid >> 3;         // 0..15
+    const int base_lane = (tid & 31) & ~7;
+    const bool has_r2 = (l < 5);
+    const bool qh = (l == 4);
+
+    const int r0 = blockIdx.x * 32 + r_local;
+    const int r1 = r0 + 16;
+    const size_t roff0 = (size_t)r0 * 108;
+    const size_t roff1 = (size_t)r1 * 108;
+    const uint8_t* dbase = static_cast<const uint8_t*>(p.down_exps);
+
+    float a0 = 0.0f, a1 = 0.0f;
+    const size_t eoff0 = (size_t)__ldg(&p.meta->top8_ids[0]) * kExpertBytes;
+    Tq1RawPair rp0 = tq1_issue_pair_8l(dbase + eoff0 + roff0, l);
+    Tq1RawPair rp1 = tq1_issue_pair_8l(dbase + eoff0 + roff1, l);
+
+    #pragma unroll 1
+    for (int e = 0; e < top_k; ++e) {
+        uint32_t w0_1, w0_2, w1_1, w1_2;
+        float d00, d01, d10, d11;
+        tq1_unpack_pair_8l(rp0, l, base_lane, w0_1, w0_2, d00, d01);
+        tq1_unpack_pair_8l(rp1, l, base_lane, w1_1, w1_2, d10, d11);
+        const uint32_t a00 = rp0.a0, a01 = rp0.a1, b00 = rp1.a0, b01 = rp1.a1;
+        if (e + 1 < top_k) {
+            const size_t en = (size_t)__ldg(&p.meta->top8_ids[e + 1]) * kExpertBytes;
+            rp0 = tq1_issue_pair_8l(dbase + en + roff0, l);
+            rp1 = tq1_issue_pair_8l(dbase + en + roff1, l);
+        }
+        const int8_t* xp = sxq + e * 512;
+        const float* dp = sd + e * 16;
+        const float* cp = scorr + e * 16;
+        const int32_t* x2p = sx2 + (e * 2) * 40 + l;
+        tq1_dot_2words_blk_packed_swar(a00, a01, d00, b00, b01, d10,
+                                       l, has_r2, qh, xp, dp, cp[l], x2p, a0, a1);
+        tq1_dot_2words_blk_packed_swar(w0_1, w0_2, d01, w1_1, w1_2, d11,
+                                       l, has_r2, qh, xp + 256, dp + 8, cp[8 + l], x2p + 40, a0, a1);
+    }
+
+    a0 += __shfl_xor_sync(0xffffffffu, a0, 1);
+    a0 += __shfl_xor_sync(0xffffffffu, a0, 2);
+    a0 += __shfl_xor_sync(0xffffffffu, a0, 4);
+    a1 += __shfl_xor_sync(0xffffffffu, a1, 1);
+    a1 += __shfl_xor_sync(0xffffffffu, a1, 2);
+    a1 += __shfl_xor_sync(0xffffffffu, a1, 4);
+
+    if (l == 0) {
+        p.out[r0] = a0 + p.residual[r0];
+        p.out[r1] = a1 + p.residual[r1];
+    }
+}
+
 } // namespace
 
-void launch_moe_gate_up_decode(const MoeGateUpDecodeParams& p, cudaStream_t stream) {
-    const dim3 grid(16, 8);
+void launch_moe_gate_up_decode(const MoeGateUpDecodeParams& p, cudaStream_t stream, int top_k) {
+    if (top_k < 1 || top_k > kMoeMaxTopK) top_k = kMoeTopK;
+    const dim3 grid(16, top_k);
     k_moe_gate_up_decode<<<grid, 256, 0, stream>>>(p);
 }
 
-void launch_moe_down_decode(const MoeDownDecodeParams& p, cudaStream_t stream) {
-    k_moe_down_decode<<<64, 128, 0, stream>>>(p);
+void launch_moe_down_decode(const MoeDownDecodeParams& p, cudaStream_t stream, int top_k) {
+    if (top_k < 1 || top_k > kMoeMaxTopK) top_k = kMoeTopK;
+    if (top_k == kMoeTopK) {
+        k_moe_down_decode<<<64, 128, 0, stream>>>(p);
+    } else {
+        const size_t smem = 960ull * static_cast<size_t>(top_k);
+        k_moe_down_decode_var<<<64, 128, smem, stream>>>(p, top_k);
+    }
 }
 
 } // namespace maple

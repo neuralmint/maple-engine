@@ -115,8 +115,8 @@ bool ModelConfig::validate(std::string* err) const {
     if (head_dim != kHeadDim) return bad("head_dim=" + std::to_string(head_dim) + " (expected 128)");
     if (n_ff_exp != kExpertFfn) return bad("n_ff_exp=" + std::to_string(n_ff_exp) + " (expected 512)");
     if (n_expert != kNumExperts) return bad("n_expert=" + std::to_string(n_expert) + " (expected 256)");
-    if (n_expert_used != kNumExpertsUsed) {
-        return bad("n_expert_used=" + std::to_string(n_expert_used) + " (expected 8)");
+    if (n_expert_used < 1 || n_expert_used > 16) {
+        return bad("n_expert_used=" + std::to_string(n_expert_used) + " outside [1, 16]");
     }
     if (n_vocab <= 0 || (n_vocab % 128) != 0) {
         return bad("n_vocab=" + std::to_string(n_vocab) +
@@ -137,6 +137,20 @@ bool ModelConfig::validate(std::string* err) const {
     if (!norm_topk_prob) return bad("norm_topk_prob must be true");
     if (max_context <= 0 || max_context > kDefaultMaxCtx) {
         return bad("max_context=" + std::to_string(max_context) + " outside [1, 65536]");
+    }
+    if (loop_layers.size() > 8) {
+        return bad("loop_layers has " + std::to_string(loop_layers.size()) +
+                   " entries (expected at most 8)");
+    }
+    for (size_t i = 0; i < loop_layers.size(); ++i) {
+        const int l = loop_layers[i];
+        if (l < 0 || l >= n_layer) {
+            return bad("loop_layers entry " + std::to_string(l) + " must be in [0, " +
+                       std::to_string(n_layer) + ")");
+        }
+        if (i > 0 && l <= loop_layers[i - 1]) {
+            return bad("loop_layers must be sorted and unique");
+        }
     }
     if (static_cast<int>(layers.size()) != n_layer) {
         return bad("layers.size()=" + std::to_string(layers.size()) + " does not match n_layer");

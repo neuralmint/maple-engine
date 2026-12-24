@@ -125,9 +125,10 @@ bool Engine::Impl::save_snapshot(int slot, std::string* err) {
     const int n = n_past;
     const int slide_active = n < kSlidingRing ? n : kSlidingRing;
 
+    const int n_kv_layers = kv_layer_count(cfg);
     size_t full_bytes = 0;
     size_t sliding_bytes = 0;
-    for (int l = 0; l < cfg.n_layer; ++l) {
+    for (int l = 0; l < n_kv_layers; ++l) {
         const KvLayerView v = kv->layer(l);
         if (v.sliding) {
             sliding_bytes += static_cast<size_t>(slide_active) * 2 * kKvHalfSlotBytes;
@@ -148,7 +149,7 @@ bool Engine::Impl::save_snapshot(int slot, std::string* err) {
 
     size_t foff = 0;
     size_t soff = 0;
-    for (int l = 0; l < cfg.n_layer; ++l) {
+    for (int l = 0; l < n_kv_layers; ++l) {
         const KvLayerView v = kv->layer(l);
         if (v.sliding) {
             const size_t kbytes = static_cast<size_t>(slide_active) * kKvHalfSlotBytes;
@@ -199,10 +200,11 @@ bool Engine::Impl::restore_snapshot(int slot, std::string* err) {
     const KvSnapshot& snap = kv_snapshots[slot];
     const int n = snap.n_past;
     const int slide_active = n < kSlidingRing ? n : kSlidingRing;
+    const int n_kv_layers = kv_layer_count(cfg);
 
     size_t foff = 0;
     size_t soff = 0;
-    for (int l = 0; l < cfg.n_layer; ++l) {
+    for (int l = 0; l < n_kv_layers; ++l) {
         const KvLayerView v = kv->layer(l);
         if (v.sliding) {
             const size_t kbytes = static_cast<size_t>(slide_active) * kKvHalfSlotBytes;
@@ -290,6 +292,23 @@ std::unique_ptr<Engine> Engine::create(const EngineOptions& opt, std::string* er
         return nullptr;
     }
     im.cfg.max_context = opt.max_context;
+    if (opt.n_expert_used > 0) {
+        // The GGUF metadata's n_expert_used is the routing arity the model
+        // was trained with. Asking the router for more experts changes the
+        // gate distribution out of distribution (even the reference model
+        // collapses at top-k > trained), so clamp the effective arity while
+        // still honoring smaller top-k values.
+        if (opt.n_expert_used <= im.cfg.n_expert_used) {
+            im.cfg.n_expert_used = opt.n_expert_used;
+        } else if (!opt.quiet) {
+            std::fprintf(stderr,
+                         "maple-engine: requested MoE top-k %d exceeds model n_expert_used=%d; "
+                         "clamping effective top-k to %d\n",
+                         opt.n_expert_used, im.cfg.n_expert_used, im.cfg.n_expert_used);
+            std::fflush(stderr);
+        }
+    }
+    im.cfg.loop_layers = opt.loop_layers;
     if (!im.cfg.validate(&e)) {
         set_err(err, e);
         return nullptr;

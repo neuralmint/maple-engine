@@ -48,10 +48,12 @@ bool ModelRunner::run_head(int row, std::string* err) {
     return true;
 }
 
-bool ModelRunner::run_layer_decode(int l, int pos, int n_kv_full, int n_kv_slide, std::string* err) {
+bool ModelRunner::run_layer_decode(int l, int pos, int n_kv_full, int n_kv_slide,
+                                   std::string* err, int kv_layer_idx) {
     const LayerWeights& lw = weights->layers[l];
     const LayerConfig& lc = cfg->layers[static_cast<size_t>(l)];
-    const KvLayerView kvv = kv->layer(l);
+    const int kvl = (kv_layer_idx < 0) ? l : kv_layer_idx;
+    const KvLayerView kvv = kv->layer(kvl);
     const bool sliding = lc.sliding;
 
     // 1. RMSNorm(hidden_a[0]) + TQ1_0 QKV GEMV -> qkv[3072]
@@ -137,7 +139,8 @@ bool ModelRunner::run_layer_decode(int l, int pos, int n_kv_full, int n_kv_slide
     launch_o_gemv_residual_decode(op, stream);
     if (!check("launch_o_gemv_residual_decode", err)) return false;
 
-    // 5. Fused RMSNorm + router GEMV + top-8/softmax + ActQ8 -> x_q8, meta
+    // 5. Fused RMSNorm + router GEMV + top-k/softmax + ActQ8 -> x_q8, meta
+    const int top_k = cfg->n_expert_used;
     RouterDecodeParams rp;
     rp.hidden = ws->hidden_b;
     rp.ffn_norm = lw.ffn_norm;
@@ -145,10 +148,10 @@ bool ModelRunner::run_layer_decode(int l, int pos, int n_kv_full, int n_kv_slide
     rp.x_q8_out = ws->x_q8;
     rp.meta = ws->moe_meta;
     rp.format = weights->router_format;
-    launch_router_fused_decode(rp, stream);
+    launch_router_fused_decode(rp, stream, top_k);
     if (!check("launch_router_fused_decode", err)) return false;
 
-    // 6. Fused 8-expert gate+up + clamp + SwiGLU + weight + ActQ8
+    // 6. Fused top-k gate+up + clamp + SwiGLU + weight + ActQ8
     MoeGateUpDecodeParams gup;
     gup.x_q8 = ws->x_q8;
     gup.gate_exps = lw.gate_exps;
@@ -156,17 +159,17 @@ bool ModelRunner::run_layer_decode(int l, int pos, int n_kv_full, int n_kv_slide
     gup.meta = ws->moe_meta;
     gup.moe_act = ws->moe_act;
     gup.clamp = lc.swiglu_clamp;
-    launch_moe_gate_up_decode(gup, stream);
+    launch_moe_gate_up_decode(gup, stream, top_k);
     if (!check("launch_moe_gate_up_decode", err)) return false;
 
-    // 7. Fused 8-expert down + weighted sum + residual -> hidden_a[0]
+    // 7. Fused top-k down + weighted sum + residual -> hidden_a[0]
     MoeDownDecodeParams mdp;
     mdp.moe_act = ws->moe_act;
     mdp.down_exps = lw.down_exps;
     mdp.meta = ws->moe_meta;
     mdp.residual = ws->hidden_b;
     mdp.out = ws->hidden_a;
-    launch_moe_down_decode(mdp, stream);
+    launch_moe_down_decode(mdp, stream, top_k);
     if (!check("launch_moe_down_decode", err)) return false;
 
     return true;
@@ -193,16 +196,25 @@ bool ModelRunner::run_decode(TokenId token, int pos, std::string* err) {
 
     for (int l = 0; l < cfg->n_layer; ++l) {
         if (!run_layer_decode(l, pos, n_kv_full, n_kv_slide, err)) return false;
+        for (size_t k = 0; k < cfg->loop_layers.size(); ++k) {
+            if (cfg->loop_layers[k] == l) {
+                if (!run_layer_decode(l, pos, n_kv_full, n_kv_slide, err,
+                                      cfg->n_layer + static_cast<int>(k))) {
+                    return false;
+                }
+            }
+        }
     }
     if (!run_head(0, err)) return false;
     return true;
 }
 
 bool ModelRunner::run_layer_prefill(int l, int p0, int n_tokens, int n_kv_full,
-                                    int n_kv_slide, std::string* err) {
+                                    int n_kv_slide, std::string* err, int kv_layer_idx) {
     const LayerWeights& lw = weights->layers[l];
     const LayerConfig& lc = cfg->layers[static_cast<size_t>(l)];
-    const KvLayerView kvv = kv->layer(l);
+    const int kvl = (kv_layer_idx < 0) ? l : kv_layer_idx;
+    const KvLayerView kvv = kv->layer(kvl);
     const bool sliding = lc.sliding;
 
     // 1. RMSNorm + ActQ8 of hidden_a[0..T-1] -> x_norm, x_q8
@@ -264,23 +276,24 @@ bool ModelRunner::run_layer_prefill(int l, int p0, int n_tokens, int n_kv_full,
                                ws->qkv, stream);
     if (!check("launch_router_gemm_prefill", err)) return false;
 
-    // 9. MoE plan: top-8/softmax/renorm, histogram, prefix sums, tiles
-    launch_moe_plan_prefill(ws->qkv, n_tokens, ws->moe_meta, stream);
+    // 9. MoE plan: top-k/softmax/renorm, histogram, prefix sums, tiles
+    const int top_k = cfg->n_expert_used;
+    launch_moe_plan_prefill(ws->qkv, n_tokens, ws->moe_meta, stream, top_k);
     if (!check("launch_moe_plan_prefill", err)) return false;
 
     // 10. Grouped gate+up + clamp/SwiGLU/weight -> ActQ8 moe_act
     launch_moe_gate_up_prefill(lw.gate_exps, lw.up_exps, ws->x_q8, ws->moe_meta,
-                               ws->moe_act, n_tokens, lc.swiglu_clamp, stream);
+                               ws->moe_act, n_tokens, lc.swiglu_clamp, stream, top_k);
     if (!check("launch_moe_gate_up_prefill", err)) return false;
 
     // 11. Grouped down -> expert_out[assign][2048]
     launch_moe_down_prefill(lw.down_exps, ws->moe_act, ws->moe_meta, ws->expert_out,
-                            n_tokens, stream);
+                            n_tokens, stream, top_k);
     if (!check("launch_moe_down_prefill", err)) return false;
 
-    // 12. Reduce 8 experts + residual -> hidden_a
+    // 12. Reduce top_k experts + residual -> hidden_a
     launch_moe_reduce_residual(ws->expert_out, ws->moe_meta, ws->hidden_b, ws->hidden_a,
-                               n_tokens, stream);
+                               n_tokens, stream, top_k);
     if (!check("launch_moe_reduce_residual", err)) return false;
 
     return true;
@@ -312,6 +325,14 @@ bool ModelRunner::run_prefill_chunk(const TokenId* tokens, int n_tokens, int p0,
 
     for (int l = 0; l < cfg->n_layer; ++l) {
         if (!run_layer_prefill(l, p0, n_tokens, n_kv_full, n_kv_slide, err)) return false;
+        for (size_t k = 0; k < cfg->loop_layers.size(); ++k) {
+            if (cfg->loop_layers[k] == l) {
+                if (!run_layer_prefill(l, p0, n_tokens, n_kv_full, n_kv_slide, err,
+                                       cfg->n_layer + static_cast<int>(k))) {
+                    return false;
+                }
+            }
+        }
     }
     if (with_head) {
         if (!run_head(n_tokens - 1, err)) return false;

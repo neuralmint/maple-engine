@@ -24,6 +24,7 @@ struct AppConfig {
     float temperature = 0.6f;
     float top_p = 0.95f;
     float repeat_penalty = 1.05f;
+    std::string loop_layers;
 };
 
 // Returns ~/.config/maple-engine/config.ini (honours $HOME, falling back to
